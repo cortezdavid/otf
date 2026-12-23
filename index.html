@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="es" class="h-full">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WOFF a OTF</title>
+<meta name="claude:search" content="Convertidor de fuentes: pegas un bloque CSS o base64 con una fuente WOFF, ves la vista previa al instante y descargas el archivo OTF con el nombre de la fuente. Dos columnas. Conversor woff to otf.">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+</style>
+</head>
+<body class="h-full bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+<main class="grid min-h-full gap-4 p-4 md:h-full md:min-h-0 md:grid-cols-2 md:grid-rows-1">
+  <section class="flex min-h-0 flex-col gap-3">
+    <h1 class="text-2xl font-bold">Pegar</h1>
+    <textarea id="entrada" spellcheck="false" class="min-h-48 flex-1 resize-none rounded-lg bg-white p-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-800"></textarea>
+  </section>
+  <section class="flex min-h-0 flex-col gap-3">
+    <h2 id="titulo" class="text-2xl font-bold">Vista previa</h2>
+    <div class="min-h-48 flex-1 overflow-auto rounded-lg border border-slate-300 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
+      <p id="muestra" class="hidden break-words text-4xl leading-snug">ABCDEFGHIJKLMNÑOPQRSTUVWXYZ<br>abcdefghijklmnñopqrstuvwxyz<br>0123456789 ¿?¡!&amp;@#<br>El veloz murciélago hindú comía feliz cardillo y kiwi.</p>
+    </div>
+    <p id="estado" role="status">La fuente aparecerá al pegar el código.</p>
+    <button id="bajar" disabled class="rounded-lg bg-indigo-600 px-5 py-3 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40">Descargar OTF</button>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let otf, nombre, turno = 0;
+const descargas = window.claude ? window.claude.use("downloads") : Promise.resolve(null);
+
+async function leerWoff(buf) {
+  const v = new DataView(buf);
+  if (v.byteLength < 44 || v.getUint32(0) !== 0x774F4646) throw new Error("No es un WOFF (debe empezar con d09G).");
+  if (v.getUint32(8) !== v.byteLength) throw new Error("La cadena está incompleta o cortada.");
+  const tablas = {};
+  for (let i = 0; i < v.getUint16(12); i++) {
+    const p = 44 + i * 20;
+    const tag = String.fromCharCode(...new Uint8Array(buf, p, 4));
+    const off = v.getUint32(p + 4), comp = v.getUint32(p + 8), orig = v.getUint32(p + 12);
+    let datos = new Uint8Array(buf.slice(off, off + comp));
+    if (comp < orig) {
+      const flujo = new Blob([datos]).stream().pipeThrough(new DecompressionStream("deflate"));
+      datos = new Uint8Array(await new Response(flujo).arrayBuffer());
+    }
+    tablas[tag] = datos;
+  }
+  return { sabor: v.getUint32(4), tablas };
+}
+
+function suma(b) {
+  let s = 0;
+  for (let i = 0; i < b.length; i += 4)
+    s = (s + ((b[i] << 24) | (b[i+1] << 16) | (b[i+2] << 8) | b[i+3])) >>> 0;
+  return s;
+}
+
+function armar(sabor, tablas) {
+  const tags = Object.keys(tablas).sort(), n = tags.length;
+  let off = 12 + n * 16;
+  const total = tags.reduce((t, k) => t + ((tablas[k].length + 3) & ~3), off);
+  const out = new Uint8Array(total), v = new DataView(out.buffer);
+  const pot = Math.floor(Math.log2(n));
+  v.setUint32(0, sabor); v.setUint16(4, n);
+  v.setUint16(6, 16 << pot); v.setUint16(8, pot); v.setUint16(10, n * 16 - (16 << pot));
+  let head = 0;
+  tags.forEach((tag, i) => {
+    const d = tablas[tag].slice(), p = 12 + i * 16;
+    if (tag === "head") { d.fill(0, 8, 12); head = off; }
+    for (let j = 0; j < 4; j++) out[p + j] = tag.charCodeAt(j);
+    v.setUint32(p + 4, suma(d)); v.setUint32(p + 8, off); v.setUint32(p + 12, d.length);
+    out.set(d, off);
+    off += (d.length + 3) & ~3;
+  });
+  v.setUint32(head + 8, (0xB1B0AFBA - suma(out)) >>> 0);
+  return out;
+}
+
+// Lee el nombre guardado dentro de la fuente (tabla "name")
+function nombreFuente(t) {
+  if (!t) return "fuente";
+  const v = new DataView(t.slice().buffer), base = v.getUint16(4), nombres = {};
+  for (let i = 0; i < v.getUint16(2); i++) {
+    const p = 6 + i * 12;
+    const plataforma = v.getUint16(p), id = v.getUint16(p + 6);
+    const ini = base + v.getUint16(p + 10), bytes = t.slice(ini, ini + v.getUint16(p + 8));
+    const texto = new TextDecoder(plataforma === 1 ? "latin1" : "utf-16be").decode(bytes);
+    const limpio = texto.replace(/[\\/:*?"<>|\x00-\x1f]/g, "").trim();
+    if (limpio) nombres[id] ??= limpio;
+  }
+  return nombres[4] || nombres[6] || nombres[1] || "fuente";
+}
+
+function reiniciar(mensaje) {
+  turno++;
+  otf = null;
+  $("muestra").classList.add("hidden");
+  $("titulo").textContent = "Vista previa";
+  $("bajar").disabled = true;
+  $("estado").textContent = mensaje;
+}
+
+$("entrada").oninput = async () => {
+  reiniciar("Leyendo…");
+  const actual = turno, texto = $("entrada").value;
+  if (!texto.trim()) return reiniciar("La fuente aparecerá al pegar el código.");
+  try {
+    const m = texto.match(/base64,([A-Za-z0-9+\/=\s]+)/);
+    let bin;
+    try { bin = atob((m ? m[1] : texto).replace(/\s/g, "")); }
+    catch { throw new Error("El base64 tiene caracteres no válidos o está cortado."); }
+    const { sabor, tablas } = await leerWoff(Uint8Array.from(bin, c => c.charCodeAt(0)).buffer);
+    const datos = armar(sabor, tablas);
+    const familia = "muestra" + actual;
+    const cara = await new FontFace(familia, datos.slice().buffer).load();
+    if (actual !== turno) return;
+    document.fonts.add(cara);
+    otf = datos;
+    nombre = nombreFuente(tablas.name);
+    $("muestra").style.fontFamily = familia;
+    $("muestra").classList.remove("hidden");
+    $("titulo").textContent = nombre;
+    $("bajar").disabled = false;
+    $("estado").textContent = "Lista para descargar.";
+  } catch (e) {
+    if (actual === turno) reiniciar("No se pudo leer: " + e.message);
+  }
+};
+
+$("bajar").onclick = async () => {
+  const filename = nombre + ".otf", data = new Blob([otf]);
+  const d = await descargas;
+  if (d) {
+    try { await d.save({ filename, data }); }
+    catch (e) { $("estado").textContent = "No se descargó: " + e.message; return; }
+  } else if (!window.claude) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(data);
+    a.download = filename;
+    a.click();
+  } else {
+    $("estado").textContent = "Esta vista no permite descargar. Abre la página en el navegador.";
+    return;
+  }
+  $("entrada").value = "";
+  reiniciar("Descargada: " + filename);
+};
+</script>
+</body>
+</html>
